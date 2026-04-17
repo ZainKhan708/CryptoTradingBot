@@ -1,0 +1,44 @@
+Metadata-Version: 2.4
+Name: kucoin-hrr-bot
+Version: 0.1.0
+Summary: High-risk, high-reward KuCoin crypto trading bot
+Requires-Python: >=3.9
+Description-Content-Type: text/markdown
+Requires-Dist: aiohttp>=3.9.0
+Requires-Dist: websockets>=12.0
+Requires-Dist: python-dotenv>=1.0.1
+Provides-Extra: dev
+Requires-Dist: pytest>=8.0.0; extra == "dev"
+Requires-Dist: pytest-asyncio>=0.23.0; extra == "dev"
+
+# KuCoin High-Risk High-Reward Trading Bot
+
+Production-oriented, event-driven crypto bot built to the provided KuCoin specification.
+
+## Features
+- Spot-focused KuCoin integration (`/api/v1/hf/*` for orders)
+- WebSocket token lifecycle, heartbeat, reconnect, idempotent re-subscribe
+- Local L2 order book with snapshot+delta sequence checks and stale protection
+- Strategy with two archetypes (breakout continuation + trend pullback)
+- Regime engine (trend/chop/crash), universe filters, TQS ranking
+- Risk controls: kill switch, caps, feed-health safe mode, daily/DD limits
+- Execution policy: post-only TTL, requotes, marketable-limit fallback
+- Position manager: mandatory stop plan, +2R/+3R partials, trailing stop, time stop
+- Paper mode and mockable adapter for sandbox-independent testing
+
+## Quick Start
+1. Create and activate a virtual env.
+2. Install dependencies:
+   - `pip install -e .[dev]`
+3. Configure:
+   - `cp .env.example .env`
+4. Run:
+   - `python -m bot.main`
+
+## Safety Defaults
+- Default mode is paper trading.
+- Live trading requires `ENABLE_LIVE_TRADING=true` and `BOT_MODE=live`.
+- API keys should be trade-only with withdrawals disabled.
+
+## Tests
+- `pytest -q`

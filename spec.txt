@@ -1,0 +1,1317 @@
+
+--- PAGE 1 ---
+
+High-Risk, High-Reward KuCoin Crypto Trading Bot
+Specification
+Executive summary
+This report defines an implementation-ready specification for a high-risk, high-reward crypto trading bot
+that runs on KuCoin (as of  2026-03-04, America/Edmonton context). The strategy is designed to  capture
+medium-to-large  directional  moves (multi‑percent  swings)  rather  than  relying  on  true  “HFT  market
+making,”  which  is  generally  disadvantaged  for  non-colocated,  retail  infrastructure  due  to  adverse
+selection / toxic flow and latency constraints. 
+The proposed bot architecture is event-driven and has four priorities:
+1)  Non-negotiable  safety  controls:  kill  switches,  exposure  caps,  state  reconciliation,  and  data-feed
+integrity gating. Break/fail procedures are treated as first-class features because KuCoin announces that
+upgrades can cause WebSocket disconnections, latency, or data loss. 
+2)  Exchange-correct execution: strict compliance with KuCoin symbol rules (tick sizes, min/max order
+sizes, minFunds) and order limits; correct WebSocket token management and heartbeat; correct local L2
+book maintenance with KuCoin’s published sequence calibration procedure. 
+3) A research-grounded core strategy: regime-aware trend/momentum + volatility breakouts with liquidity
+and order-flow filters. This aligns with evidence of momentum and attention effects in crypto returns and
+strong information content in order flow. 
+4) A safe learning layer: a meta-model that improves trade selection and sizing over time via walk-forward
+training, conservative promotion (shadow → canary → full), overfitting-aware evaluation (Deflated Sharpe
+gate), and concept drift detection triggers. 
+The deliverables include: default parameters, KuCoin integration specification, required data feeds and
+schemas, concrete signal rules (two entry archetypes), scoring and ranking, execution/exit logic, position
+sizing math, observability metrics, ML pipeline, testing plan, infrastructure/security checklist, operational
+procedures,  comparison  tables,  a  phased  roadmap  (MVP  → v1  → v2),  and  mermaid  diagrams  for
+architecture and order lifecycle.
+Default parameters and explicit assumptions
+Interpretation guidance: If you later adjust these defaults, do so via a central config schema and preserve
+all original defaults as “baseline-v1” for reproducibility.
+1
+2
+3
+4
+5
+1
+
+--- PAGE 2 ---
+
+Initial default parameter table
+Category Parameter Default Notes
+Bot mode Trading venue KuCoin Exchange integration details below.
+Bot mode Product type Spot Futures/margin/leverage: 
+unspecified (v2 optional).
+Accounting Base quote
+currency USDT Universe restricted to *-USDT.
+Timeframes Decision
+timeframe 1h candlesEntries are evaluated on 1h close
+and microstructure filters (5m/1m).
+Timeframes Trend
+timeframe 4h candlesTrend filter and ATR(4h).
+Timeframes Context
+timeframe 1d Used for regime & longer
+momentum.
+Momentum
+features Lookbacks 1h / 4h / 24h / 3d / 7dRequired per user .
+Volatility ATR period 14 ATR computed on 4h candles.
+Volatility ATR source True RangeStandard ATR definition (Wilder
+style).
+Universe Max symbols
+tracked 50 Top 50 by 24h quote volume
+among *-USDT (see thresholds).
+Universe Min 24h quote
+volume 10,000,000 USDTAssumption; tune after fees/
+slippage measurement.
+Universe Max spread
+(mid) 0.30% (30 bps)Assumption; relax to 50 bps only in
+“Trend” regimes.
+Universe
+Min depth
+within ±0.50% of
+mid
+≥ 100,000 USDT per sideAssumption; computed from local
+L2 book.
+Regime Trend regime
+threshold
+ADX(4h) ≥ 22 and EMA
+alignment
+Assumption; details in regime
+section.
+Regime Chop regime
+threshold
+ADX(4h) < 18 and low EMA
+separationAssumption.
+Regime Crash regime
+threshold
+Market proxy 24h return
+≤ −8% OR 4h return ≤
+−4% OR vol z-score ≥ 2.5
+Assumption; tune.
+Risk Risk per trade 1.0% of equityExplicit default requested.
+2
+
+--- PAGE 3 ---
+
+Category Parameter Default Notes
+Risk Max concurrent
+positions 5 Explicit default requested.
+Risk Portfolio risk
+cap 6% of equitySum of initial risk across open
+trades.
+Stops Initial stop
+multiplier k = 2.0 × ATR(4h)Explicit default requested.
+Stops Trailing
+activation +1R Explicit default requested.
+Stops Trailing
+multiplier m = 2.5 × ATR(4h)Explicit default requested.
+Exits Partial take-
+profit
+35% at +2R, 25% at +3R,
+40% trail
+Default assumption (high-risk
+profile).
+Exits Time stop Exit if < +0.5R after 24 ×
+1h bars Default assumption.
+Execution Primary order
+type Post-only limitPost-only semantics per KuCoin
+definitions. 
+Execution Post-only TTL 15 secondsIf not filled, re-price or fall back.
+Execution Requote steps 1 tick per retry, max 3
+retries
+Tick size comes from 
+priceIncrement. 
+Execution Fallback Marketable limit with
+slippage cap
+Uses book-derived price + cap;
+bounded by priceLimitRate
+where applicable. 
+Fees Fee source KuCoin “actual fee”
+endpoints
+Do not assume 0.1% universally;
+pair-specific. 
+Learning ML objectiveMeta-model “trade quality”
+classifier
+Base strategy generates
+candidates; ML filters/sizes. 
+Learning Retrain cadence Weekly + drift-triggeredDefault assumption; see drift
+section.
+Safety API withdrawals Disabled for bot keysOperational policy requirement.
+Safety Kill switches Enabled Hard conditions specified below.
+Explicit assumptions (marking unspecified items)
+Leverage allowed:unspecified (default spec assumes no leverage / spot-only). 
+Short-selling allowed:unspecified (spot-only implies long/flat). 
+Capital size / risk appetite boundary:unspecified (defaults assume aggressive but survivable). 
+6
+7
+8
+9
+5
+• 
+• 
+• 
+3
+
+--- PAGE 4 ---
+
+Budget constraints: none (as requested). 
+Programming language: unspecified (spec is language-agnostic; assumes modern stack). 
+Data vendors (optional attention/sentiment): unspecified; all external data is optional and must
+degrade gracefully.
+KuCoin integration and exchange constraints
+This section is deliberately KuCoin-specific. If any KuCoin detail changes after 2026-03-04, trust  current
+official KuCoin docs first; treat older blog posts and third-party sources as non-authoritative.
+Authentication, API key/secret/passphrase handling (classic REST)
+KuCoin private REST calls require headers including KC-API-KEY, KC-API-SIGN, KC-API-TIMESTAMP, 
+KC-API-PASSPHRASE,  and  KC-API-KEY-VERSION.  KuCoin  specifies  HMAC-SHA256  signing  of
+{timestamp + method + endpoint + body} with the API secret and Base64 encoding; KuCoin also
+specifies the passphrase must be HMAC-SHA256 encrypted with the API secret and Base64 encoded before
+use. 
+Non-negotiable implementation requirements - Store  API Key,  Secret, and  Passphrase in a secrets
+manager; KuCoin notes these cannot be recovered if lost and you must create a new API key. 
+- The signature string must use the un-URL-encoded endpoint when generating the signature, and JSON
+must be consistent with the sent body (no extra spaces). 
+- All timestamps are in milliseconds for REST signing unless you enable higher precision in specific contexts
+(gateway timestamps are available but optional). 
+IP whitelist and key lifecycle rules
+KuCoin’s API creation guidance states that to enable permissions you must add your IP to the whitelist and
+warns that API keys enabled for spot/margin/futures trading but not linked to an IP may be deleted or have
+trade permissions disabled after 30 days of inactivity. 
+Operational spec - Production bot must run behind static egress IP(s) (NAT gateway / fixed cloud IP) and
+those IPs must be whitelisted.
+- Bot API keys must be trade-only (no withdrawal/transfer). 
+Rate limits: pools, weights, and retries
+KuCoin uses resource pools with quotas; requests consume a documented  api-rate-limit-weight
+and quotas reset on a 30-second cycle. Exceeding limits returns HTTP 429 with error code 429000 and rate-
+limit  headers  indicating  reset  timing.  Public  endpoints  are  IP-rate-limited;  KuCoin  recommends  using
+WebSockets when supported to reduce public REST load. 
+Implementation requirements - Centralized rate limiter keyed by pool ( Spot, Futures, Public, etc.)
+and weight.
+- Automatic backoff on 429 respecting KuCoin-provided reset headers. 
+- Avoid polling public REST for market data when WebSocket topics exist. 
+• 
+• 
+• 
+10
+11
+10
+10
+12
+13
+14
+15
+4
+
+--- PAGE 5 ---
+
+Classic WebSocket: tokens, token refresh, heartbeat
+KuCoin  Classic  WebSocket  requires  obtaining  a  token  and  endpoint  via:  -  Public  token  (spot/margin):
+POST /api/v1/bullet-public
+- Private token (spot/margin): POST /api/v1/bullet-private
+KuCoin states: - Token is valid for 24 hours and a connection is expected to disconnect after ~24 hours. 
+- Spot/margin tokens must be obtained from the spot base URL; futures tokens from the futures base URL;
+they cannot be mixed. 
+-  Token  endpoints  return  pingInterval and  pingTimeout;  sample  values  show
+pingInterval=18000ms and pingTimeout=10000ms (these can change). 
+Implementation  requirements -  WebSocket  Manager  must  implement:  -  Token  acquisition;  endpoint
+selection; reconnect logic.
+- Scheduled reconnect at T+23h to avoid forced disconnect.
+- Heartbeat: send ping at or before pingInterval, treat absence of pong within pingTimeout as
+disconnect. 
+- WebSocket subscriptions must be idempotent after reconnect.
+Required WebSocket topics (Classic Spot)
+Core  public  topics:  -  Order  book  L2  incremental:/market/level2:{symbol} (supports  up  to  100
+symbols; real-time push). 
+- Trades (match execution / Level 3 prints):/market/match:{symbol} (supports up to 100 symbols;
+real-time push). 
+- Ticker BBO changes:/market/ticker:{symbol} (supports up to 100 symbols; pushes every 100ms).
+Core private topics: -  Order change events:/spotMarket/tradeOrders (pushes statuses like  new, 
+open, match, done; includes liquidity and feeType info). 
+- Balance changes:/account/balance (push on balance change). 
+- Stop-order change events:/spotMarket/advancedOrders. 
+Symbol rules, tick sizes, min/max sizes, minFunds, and price protection
+The bot must validate every order against KuCoin’s symbol metadata: -  baseMinSize,  baseMaxSize
+define min/max order sizes.
+- baseIncrement defines quantity step.
+- priceIncrement defines the allowed price tick (price must be a positive integer multiple of it).
+- minFunds rules apply to limit and market orders; orders below minFunds can be rejected.
+-  priceLimitRate exists in symbol metadata and ties into price protection mechanisms described in
+order placement docs. 
+Implementation requirements - Cache symbol metadata from GET /api/v2/symbols/{symbol} and
+refresh at least daily (and on any order rejection indicating increment mismatch). 
+- Validation must enforce: -  price % priceIncrement == 0 (within decimal precision). -  size % 
+16
+15
+15
+17
+18
+19
+20
+21
+22
+23
+24
+25
+7
+5
+
+--- PAGE 6 ---
+
+baseIncrement == 0. - size within [baseMinSize, baseMaxSize]. - notional meets minFunds rules
+for the chosen order type. 
+Active order limits and stop order limits
+KuCoin specifies: - Max active spot orders: 2000 per account, 200 per trading pair. 
+- Max untriggered stop orders: 20 per trading pair per account. 
+These limits must be enforced in the risk/execution layer .
+Spot HF (trade_hf) and /hf/* endpoints vs classic endpoints
+KuCoin announced a Spot API high-frequency account type trade_hf (shown as “Pro Account” on web),
+described as parallel to other accounts and having lower latency and higher frequency limits than trade
+accounts; signature method is the same. 
+Separately,  KuCoin’s  docs  show  spot  order  placement using  POST /api/v1/hf/orders,  and  older
+POST /api/v1/orders is marked abandoned with a recommendation to use /hf/orders instead. 
+Interpretation for implementation (practical) - Implement against the  current recommended  /api/
+v1/hf/* endpoints for spot orders/fills/order queries. 
+- Treat  trade_hf as an  account type that may be needed for some account-ledger behaviors; design
+account selection and ledger transfers accordingly. 
+Pro API / UTA warning (do not use for production trading)
+KuCoin’s Pro API documentation explicitly states it is under active development and must not be used in
+production or live trading, with behavior subject to change without notice. 
+Policy for this spec: Use Classic REST/WebSocket for live trading; Pro endpoints may be used only for non-
+critical, read-only diagnostics if needed, and only after verification.
+Sandbox status and implications
+KuCoin announced it would suspend/delist sandbox for maintenance and present it later in a new form. 
+KuCoin’s  beginner  docs  (localized)  state  that  the  independent  sandbox  is  temporarily  offline  and
+recommend mocking order interfaces and using small funds for strategy tests. 
+Testing design requirement: The bot must include  simulation and paper-trading modes that do not
+depend on KuCoin sandbox availability.
+7
+26
+27
+28
+29
+30
+31
+32
+33
+34
+6
+
+--- PAGE 7 ---
+
+Required comparison table: trade_hf vs classic (implementation view)
+Dimension “Classic” spot trading
+(current docs) trade_hf / HF contextImplementation implication
+Account type Standard trade account
+types exist (trade, etc.)
+trade_hf described as
+parallel account type;
+lower latency & higher
+frequency limit
+Keep account abstraction to
+support selecting account
+type and handling HF
+ledgers. 
+Spot order
+placement
+endpoint
+POST /api/v1/hf/
+orders (documented
+under Spot “Add Order”)
+/hf/* endpoints also
+appear for cancel-all, fills,
+etc.
+Standardize on /api/v1/
+hf/* endpoints for spot
+orders/fills/queries. 
+Older spot
+order
+endpoint
+/api/v1/orders N/A Considered abandoned; do
+not use. 
+Fills endpoint GET /api/v1/hf/
+fills (recommended)Same Use for reconciliation +
+labeling. 
+Cancel all
+orders
+DELETE /api/v1/hf/
+orders/cancelAll Same Implement kill switch
+“cancel all.” 
+Signature Same HMAC process Same One signing module for all
+private REST. 
+Market data, feature store, and local L2 book construction
+Required feeds and what each is used for
+Minimum live feeds (Spot) - /market/level2:{symbol}: local order book reconstruction, spread/depth
+metrics, slippage models, execution gating. 
+-  /market/match:{symbol}:  order-flow  imbalance  and  microstructure  features  (trade  intensity,
+aggressor imbalance proxy). 
+- /market/ticker:{symbol}: top-of-book monitoring (BBO) with high cadence (100ms). 
+- /spotMarket/tradeOrders: authoritative fills and maker/taker classification for your own orders; used
+for state and metrics. 
+- /account/balance: rapid detection of balance/available changes. 
+- /spotMarket/advancedOrders: stop-order lifecycle. 
+Supporting REST endpoints (Spot) - GET /api/v2/symbols/{symbol}: symbol rules (ticks, minFunds,
+priceLimitRate). 
+- GET /api/v2/symbols: symbol universe enumeration. 
+- “Get Full OrderBook” (Level 2 snapshot): required to seed L2 reconstruction. 
+- GET /api/v1/trade-fees: maker/taker fee schedule per symbol (up to 10 symbols/query). 
+31
+35
+36
+37
+38
+39
+19
+20
+21
+22
+23
+24
+7
+40
+19
+41
+7
+
+--- PAGE 8 ---
+
+Rule: If WebSocket provides it, prefer WebSocket because KuCoin warns REST has strict frequency controls
+and recommends WebSocket for real-time data. 
+Local L2 book maintenance (REST snapshot + incremental deltas, sequence handling)
+KuCoin provides a specific calibration procedure for the spot incremental order book feed:
+Subscribe to /market/level2:{symbol} and cache updates immediately. 
+Fetch the Level 2 snapshot (Full OrderBook) via REST. 
+Replay cached updates onto the snapshot. 
+Maintain continuity using sequence rules:
+Ensure sequenceStart(new) <= sequenceEnd(old)+1 and sequenceEnd(new) > 
+sequenceEnd(old). 
+Discard messages prior to the aligned sequence. 
+Note: per-record sequence in changes represents the last modification of that price level and does
+not imply continuity. 
+Critical failure rule: If the bot detects a sequence gap that cannot be repaired under policy, it must mark
+the book “stale” and halt entries for that symbol (safe-mode), because spread/depth and slippage estimates
+become untrustworthy.
+Required WebSocket topics table (Spot) with purpose
+Topic Type Push
+cadence Used for Notes
+/market/level2:
+{symbol} Public Real-time
+L2 book, slippage
+model, spread/
+depth
+Supports up to 100
+symbols; requires
+calibration. 
+/market/match:
+{symbol} Public Real-time
+Order-flow
+imbalance; trade
+intensity
+Supports up to 100
+symbols. 
+/market/ticker:
+{symbol} Public ~100ms BBO and fast
+monitoring
+Supports up to 100
+symbols. 
+/spotMarket/
+tradeOrders Private Real-time Order lifecycle, fills,
+maker/taker
+Includes liquidity
+and status transitions. 
+/account/balancePrivate Real-time
+(on change)
+Balance & margin
+availability
+Trigger reconciliation if
+mismatched. 
+/spotMarket/
+advancedOrders Private Real-time Stop-order lifecycle
+Needed to ensure
+protective stops exist. 
+15
+• 
+• 
+• 
+• 
+• 
+• 
+• 
+19
+19
+20
+21
+22
+23
+24
+8
+
+--- PAGE 9 ---
+
+Feature store requirements (what gets persisted)
+The bot needs a persistent store for: - Candle history (1h/4h/1d), derived indicators, and returns.
+- A compressed order-flow feature stream (aggregate per minute).
+- Execution and post-trade stats (fill price, slippage, maker/taker , latency).
+- Training dataset snapshots (features + labels), and model registry items (model hash, training window,
+metrics).
+Trading strategy specification
+Objectives, assumptions, and non-negotiable risk controls
+Objectives -  Pursue  high-risk/high-reward  returns  by  participating  in  strong  directional  moves  with  a
+strategy that can run unattended. - Trade selection must adapt to changing market regimes and liquidity
+conditions. - Over time, the bot should improve by learning which trades to accept and how to size/exit
+them safely.
+Assumptions - Spot-only (long/flat), no leverage unless later enabled (unspecified).
+- Trade costs are non-trivial and vary by symbol; do not rely on a universal 0.1% fee, though many pairs may
+use 0.1% maker/taker as examples in KuCoin support docs. 
+Non-negotiable risk controls (hard requirements)
+1)  Kill switch: cancel and stop - On trigger: cancel all open orders, stop placing new orders, optionally
+convert to USDT (conversion behavior: unspecified), and alert operator . - Must be able to call KuCoin cancel-
+all HF endpoint. 
+2)  Max daily loss & max drawdown - Default trigger: daily realized P&L ≤ −4% equity OR trailing 7‑day
+drawdown ≥ −10% equity (assumptions; tune). - Trigger safe-mode and require manual reset.
+3) Mandatory protective stop logic - Every position requires a protective stop plan immediately after fill;
+respect stop order limits (20 untriggered stops per pair). 
+4)  Data feed integrity gating - If KuCoin maintenance/upgrade periods cause delayed/lost WebSocket
+pushes (balances/private orders/L2 increments), the bot must enter safe-mode and reduce risk. KuCoin
+explicitly warns such loss/delay can occur during upgrades. 
+5) State reconciliation - Periodically reconcile open orders and positions using exchange truth (orders/fills
+endpoints and private order feed). - Rationale: KuCoin itself recommends maintaining open-order state and
+using streaming feeds for high-volume trading contexts (stated for futures; concept applies generally). 
+6) Order limit enforcement - Never exceed 2000 active orders per account or 200 per trading pair; never
+exceed stop-order untriggered limits. 
+7)  Strict  order  validation -  Reject  locally  before  sending  any  order  that  violates  priceIncrement, 
+baseIncrement, baseMinSize, or minFunds. 
+42
+38
+27
+2
+43
+44
+7
+9
+
+--- PAGE 10 ---
+
+Research basis for choosing momentum + order-flow filters
+Momentum/trend: Liu & Tsyvinski document predictable components in crypto returns and analyze
+return characteristics distinct from traditional asset factors. 
+Factor evidence including momentum: Liu, Tsyvinski & Wu find market, size, and momentum
+factors capture cross-sectional expected crypto returns. 
+Order flow: Anastasopoulos (2026) reports that order flow dominates economic fundamentals for
+out-of-sample prediction in crypto and has persistent effects on returns; this supports using flow
+features for trade filtering and timing. 
+Attention: Investor attention proxies (e.g., Google search) are empirically linked to subsequent
+returns, volatility, and volume in crypto cross-sections, motivating attention as an optional regime
+filter (not a core trigger). 
+Universe selection rules and default thresholds
+Universe is rebuilt every 15 minutes and is the intersection of:
+1) Quote currency constraint - Symbol must be BASE-USDT.
+2) Volume filter - 24h quote volume ≥ 10,000,000 USDT (default assumption), OR be in the top 50USDT
+pairs by 24h quote volume (whichever yields fewer symbols).
+- Implementation uses KuCoin “All Tickers” REST for ranking (endpoint unspecified here; use official docs).
+3) Spread filter - Mid-spread ≤ 0.30% at decision time measured from local L2 (top-of-book).
+4) Depth filter - Sum of bid notional within 0.50% of mid ≥ 100,000 USDT, and same on ask side.
+5) Operational reliability filter - Exclude symbols whose L2 book is stale, whose WebSocket sequence gaps
+exceed repair tolerance, or whose order placement has recently triggered increment/minFunds rejections.
+Full feature set (including required lookbacks)
+All features are computed at decision time for each candidate symbol.
+Multi-timeframe momentum (required lookbacks)
+Compute log returns over: - 1h, 4h, 24h, 3d (72h), 7d (168h).
+Derive: - Momentum z-score per symbol relative to universe. - Trend slope: EMA20 and EMA50 on 4h; slope
+of EMA50.
+(These indicators are standard; their use here is motivated by momentum evidence in crypto literature.) 
+ATR/volatility features
+ATR(14) on 4h candles.
+• 
+45
+• 
+46
+• 
+47
+• 
+48
+7
+49
+• 
+10
+
+--- PAGE 11 ---
+
+Realized volatility (std of 1h returns over last 48h).
+Volatility z-score (current realized vol vs rolling 30‑day distribution).
+Order-flow imbalance from /market/match (required)
+From  /market/match:{symbol} stream:  -  Aggregate  into  1-minute  buckets:  -  buy_volume, 
+sell_volume (using taker-side flag if provided; otherwise infer from match side fields). -  OFI_5m = 
+(buy_volume - sell_volume) / (buy_volume + sell_volume + ε) over last 5 minutes. - Trade
+count imbalance similarly.
+Order flow relevance is supported by recent research showing predictive power for crypto returns. 
+Spread/depth and execution risk metrics (required)
+From local L2: - spread_bps = (ask1 - bid1) / mid * 10,000. - depth1_notional (top level),
+depth5_notional (sum  of  top  5).  -  depth_50bps_notional and  depth_100bps_notional.  -
+Slippage estimate for a hypothetical order size: simulate sweeping the book up to size and compute
+expected execution price and price impact.
+All of this requires correct L2 reconstruction per KuCoin calibration procedure. 
+Funding rates (required if futures enabled; otherwise “unused”)
+If later enabling futures: - Current funding rate:  GET /api-futures.kucoin.com/api/v1/funding-
+rate/{symbol}/current. 
+- Funding history: GET /api-futures.kucoin.com/api/v1/contract/funding-rates. 
+- Settlement times and cadence can vary (8-hour or 4-hour , per KuCoin support docs/announcements);
+model should treat funding events as risk windows. 
+Optional attention/sentiment sources (explicitly optional)
+These are  optional and must be designed to fail gracefully: - Google Trends abnormal search volume
+(attention) as a regime modifier . 
+- Social sentiment indicators (X/Twitter , Reddit) as weak filters only (high risk of manipulation and dataset
+bias; treat as “soft evidence”).
+- If used, store raw signals and computed features separately for audit.
+Regime detection logic with numeric thresholds
+Regime is computed every 15 minutes using a market proxy basket (default: BTC-USDT + top 9 by volume,
+equally weighted; assumption) and universe breadth.
+Compute: -  MKT_ret_4h,  MKT_ret_24h -  MKT_vol_24h (realized vol of 1h returns over last 24h),
+MKT_vol_z (vs 30-day history) - Breadth_24h = fraction of universe with 24h return > 0
+Define regimes:
+• 
+• 
+50
+19
+51
+52
+53
+48
+11
+
+--- PAGE 12 ---
+
+Trend -  EMA  condition  on  market  proxy:  EMA20_4h > EMA50_4h AND  slope(EMA50_4h) > 0 -
+ADX_4h >= 22 (market proxy) - Breadth_24h >= 0.55 - Crash condition not met
+Chop - ADX_4h < 18 - Absolute EMA separation small: |EMA20_4h - EMA50_4h| / price < 0.01 -
+Breadth_24h between 0.45 and 0.55
+Crash - MKT_ret_24h <= -0.08 OR MKT_ret_4h <= -0.04 OR MKT_vol_z >= 2.5
+These thresholds are defaults (assumptions). Concept drift literature emphasizes that financial time series
+are non-stationary and regime boundaries can shift; therefore, thresholds must be tunable and monitored.
+Regime effects (policy): - Trend: allow standard risk (1% per trade) and broader universe (spread up to 50
+bps). - Chop: reduce entries (raise signal confidence thresholds) and reduce risk per trade to 0.5%. - Crash:
+stop new entries or only allow “crash-approved” setups (unspecified; default = stop entries), tighten portfolio
+risk (cap 2%), and prefer holding USDT.
+Two concrete entry archetypes with exact rules and defaults
+All entries are evaluated only when: - L2 book is  healthy (no sequence issues) and spreads/depth pass
+universe filters. - Global regime is not Crash (unless explicitly enabled).
+Entry archetype A: breakout continuation (primary)
+Timeframes: trend = 4h; trigger = 1h close; microstructure confirmation = last 5 minutes.
+Definitions -  DonchianHigh_20_4h = max(high of last 20 completed 4h candles) -
+ATR_4h = ATR(14) on 4h candles -  OFI_5m as defined above -  Spread_bps at decision time -
+BreakoutBuffer = 0.10 × ATR_4h - MaxEntryChase = 0.50 × ATR_4h
+Long  entry  conditions  (all  must  be  true) 1)  Trend  alignment:  -  close_4h > EMA50_4h AND
+EMA20_4h  >  EMA50_4h AND  slope(EMA50_4h)  >  0 2)  Breakout:  -  close_1h  >=  
+DonchianHigh_20_4h + BreakoutBuffer 3) Volatility gate: - ATR_4h / close_4h between 0.01 and
+0.08 (1%–8%) (assumption) 4) Liquidity gate: -  Spread_bps <= 30 (or 50 in Trend regime) AND depth
+thresholds met 5) Flow confirmation: -  OFI_5m >= +0.15 (assumption) 6) Chase guard: - Current mid
+price is not more than MaxEntryChase above breakout level; otherwise skip (avoid late entries).
+Entry price plan - Preferred: post-only buy limit at bid1 (or bid1 + 1 tick if spread allows posting
+without crossing). - TTL = 15s, up to 3 requotes.
+Entry archetype B: trend pullback (secondary)
+Timeframes: trend = 4h; pullback pattern = 1h; microstructure confirmation = last 5 minutes.
+54
+12
+
+--- PAGE 13 ---
+
+Definitions -  ATR_4h = ATR(14) -  PullbackDepth = (EMA20_4h - low_1h) / ATR_4h -
+PullbackLimit = 1.0 ATR_4h (max pullback depth allowed; assumption) - Reclaim = close_1h 
+crosses above EMA20_1h (cross condition) - StopLine = EMA50_4h (trend invalidation reference)
+Long entry conditions 1) Trend alignment: - EMA20_4h > EMA50_4h AND close_4h > EMA50_4h 2)
+Pullback condition: - Price has traded down toward EMA20 on 4h without breaking trend: - low_1h >= 
+EMA50_4h  -  0.25  ×  ATR_4h (do  not  allow  deep  breaks  of  EMA50_4h;  assumption)  -
+PullbackDepth <= PullbackLimit 3) Trigger: - Reclaim occurs (close crosses above EMA20_1h after
+being below in the previous 1–6 hours) 4) Liquidity + spread gates pass 5) Flow confirmation: - OFI_5m >= 
++0.05 (weaker than breakout) 6) Time filter: - Do not enter during known KuCoin upgrade windows if feed
+health is degraded. 
+Trade-quality scoring formula and ranking
+When  multiple  symbols  qualify,  compute  a  cross-sectional  score  and  select  top  candidates  until  max
+concurrency.
+Normalization -  Compute  z-scores  across  universe  at  decision  time:  -  z_mom,  z_break,  z_liq, 
+z_flow - Clip each z-score to [-3, +3]. - Map to [0,1] with logistic: σ(z) = 1 / (1 + exp(-z)).
+Score definition
+Where: - z_mom: weighted sum of standardized returns (1h, 4h, 24h, 3d, 7d) + EMA slope contribution. -
+z_break:  breakout  strength  =  (close_1h - breakout_level) / ATR_4h for  archetype  A,  or
+(close_1h - EMA20_1h) / ATR_4h for archetype B. -  z_liq: inverse spread + depth within 50bps
+and  100bps.  -  z_flow:  OFI_5m  and  trade  intensity.  -  P_corr:  correlation  penalty  (details  below).  -
+P_ops: operational risk penalty (feed health, rate limit stress, upcoming maintenance).
+Weights are defaults (assumptions) and should be configurable.
+Order placement/execution policy (post-only, TTL, fallback)
+Why post-only as default
+KuCoin’s terms specify post-only orders are intended to be maker; if a post-only order would immediately
+match existing orders (except some iceberg/hidden exceptions), it will be canceled. This helps control fees
+and adverse selection at entry. 
+Execution steps (exact, implementation-ready)
+Inputs: symbol, side, target size, entry reason (A or B), current book, symbol meta, fees.
+2
+TQS=0.30⋅ σ(z )+mom 0.25⋅ σ(z )+break 0.20⋅ σ(z )+liq 0.15⋅ σ(z )−flow 0.05⋅ P −corr 0.05⋅ P 
+ops
+6
+13
+
+--- PAGE 14 ---
+
+1) Pre-trade checks - Ensure account trading permission OK and IP whitelisted (operational config). 
+- Ensure active orders < limits (2000 global, 200 per symbol). 
+- Ensure symbol meta cached and fresh; validate enableTrading=true. 
+2) Compute order price and size - Compute size_raw from position sizing math (below). - Round down
+to  baseIncrement. - Ensure size ≥ baseMinSize. - Compute notional and ensure  minFunds rule
+satisfied (if not, increase size to minFunds or skip if that violates risk constraints). 
+3)  Post-only limit attempt - For buy:  price = bid1 (or  bid1 + tick if it remains < ask1 and still
+posts).  -  For  sell:  price = ask1 (or  ask1 - tick if  it  remains  >  bid1).  -  Set  postOnly=true, 
+timeInForce=GTT, cancelAfter=TTL(15s). - Place order via POST /api/v1/hf/orders (or use /
+sync only if you explicitly want synchronous results and accept slower behavior). 
+4)  Monitor  fill -  Primary:  listen  to  /spotMarket/tradeOrders for  status  transitions  and  fills;  use
+liquidity to classify maker/taker . 
+-  Secondary:  if  no  updates  within  TTL+grace,  query  order  status  via  HF  order  endpoints  (endpoint
+unspecified here; follow official docs).
+5) Fallback behavior if not filled - Up to 3 requotes, each time adjusting by 1 tick toward the spread while
+maintaining post-only constraints. - If still unfilled and signal is still valid: - Place marketable limit with a
+strict slippage cap: - Buy: price_cap = min(ask1 + S, mid*(1 + maxSlip)) - Sell: price_cap = 
+max(bid1 - S, mid*(1 - maxSlip)) - Default  maxSlip = 0.003 (0.30%) (assumption). - Respect
+symbol tick size rounding. - Rationale: A marketable limit bounds worst-case price, while market orders can
+slip heavily in thin books.
+6)  Fee  handling -  Fetch  per-symbol  fee  rates  via  GET /api/v1/trade-fees and  incorporate  into
+expected cost and slippage model. 
+- Persist maker/taker ratio using order-feed liquidity fields. 
+7)  Exact  validation  steps  against  tick  sizes  (must  be  implemented) -  price  =  
+round_to_increment(price,  priceIncrement) -  size  =  floor_to_increment(size,  
+baseIncrement) - Notional and minFunds checks as described in KuCoin symbol doc. 
+Exit rules with numeric defaults
+Exits must be defined at the moment of fill.
+Initial stop-loss (required default)
+For long positions: - StopPrice = EntryPrice - k × ATR_4h, with k = 2.0.
+- Round stop price to priceIncrement.
+- Ensure stop order still meets minFunds constraints when triggered; KuCoin notes that take-profit/stop-loss
+orders at market or limit prices can be rejected when triggered if below constraints. 
+Stop order placement: - Use KuCoin stop-order API and obey max 20 untriggered stop orders per trading
+pair . 
+12
+26
+7
+7
+55
+22
+41
+22
+7
+56
+27
+14
+
+--- PAGE 15 ---
+
+Trailing stop mechanics (defaults)
+Define R = EntryPrice - StopPrice (risk per unit). 
+Trailing activates once HighSinceEntry >= EntryPrice + 1R. 
+Trailing stop level:
+TrailStop = HighSinceEntry - m × ATR_4h, with m = 2.5. 
+Stop is monotonic: only ratchets upward for long.
+Partial take-profit (defaults)
+At +2R: sell 35% of position (marketable limit with tight slippage cap).
+At +3R: sell 25% of position.
+Remaining 40%: trail using trailing stop until stopped or time-stopped.
+(Percentages are defaults; adjust after analyzing MFE/MAE.)
+Time stop (default)
+Exit the position at marketable limit if it has not achieved at least +0.5R within 24 hours (24 × 1h
+candles). 
+Also exit if spread widens beyond 2× universe cap and remains > 10 minutes (liquidity deterioration
+stop; assumption).
+Position sizing math and portfolio caps
+Per-trade sizing (default 1% equity risk)
+Let: -  E = current equity in USDT -  r = 0.01 (1% per trade) -  EntryPrice,  StopPrice -
+RiskPerUnit = EntryPrice - StopPrice (long)
+Then: 
+Apply  constraints:  -  Round  down  to  baseIncrement.  -  Verify  notional  meets  minFunds.  -  Verify
+projected slippage cost + fees do not exceed a cap (default 0.5R; assumption).
+Portfolio caps
+Max concurrent positions: 5. 
+Sum of initial risk across positions: ≤ 6% of equity (default). 
+Single-symbol cap: ≤ 2% equity risk (assumption).
+Sector/correlation cap: see below.
+Correlation penalty
+Compute rolling correlations of 1h returns over last 7 days among eligible symbols.
+• 
+• 
+• 
+• 
+• 
+• 
+• 
+• 
+• 
+• 
+PositionSizeBase= 
+RiskPerUnit
+E⋅r
+• 
+• 
+• 
+• 
+15
+
+--- PAGE 16 ---
+
+Define: -  corr_to_portfolio = max correlation of candidate with any open position -
+Penalty: - P_corr = 0 if corr ≤ 0.60 - P_corr = 0.5 if 0.60 < corr ≤ 0.80 - P_corr = 1.0 if corr >
+0.80
+Additionally, apply a hard rule: - If corr > 0.85, do not open unless replacing an existing correlated position
+(net correlation reduction).
+Monitoring metrics and observability
+Minimum metrics (computed continuously and persisted):
+Execution quality - Slippage (bps and USDT): expected (book-sim) vs realized fill. - Maker/taker ratio from
+order feed liquidity. - Fill latency: decision time → order ack → fill.
+- Order rejection rate by rejection reason (increment, minFunds, insufficient funds). 
+Strategy performance - Win rate, average win/loss, profit factor . - MFE/MAE distributions by archetype and
+regime. - Max drawdown, daily P&L, rolling Sharpe (informational).
+Feed health - WebSocket heartbeat success rate. - Message gap detection for L2 sequences; number of
+resyncs. - Staleness timers per feed and per symbol.
+System health - REST 429 rate-limit events and pool remaining quotas (from headers). - CPU/memory;
+queue size; time spent in critical loops.
+Learning system and validation gates
+ML/meta-model design (what it does and what it does not do)
+The ML component is a meta-model that operates on candidate trades produced by the deterministic
+strategy. It should not be tasked with “discovering alpha from scratch” in v1; instead it learns  which
+occurrences of archetype A/B are favorable and how to adjust sizing and exit aggressiveness.
+This design reflects: - Evidence that order flow has strong predictive content (good for ML features). 
+-  The  need  to  control  selection  bias  and  overfitting  in  backtests  via  Deflated  Sharpe  style  gates  and
+disciplined promotion. 
+Feature set for ML (explicit list)
+At candidate time  t: - Symbol meta: spread_bps, depth_50bps, depth_100bps, slippage_estimate(size). -
+Momentum: returns over 1h, 4h, 24h, 3d, 7d; EMA slopes; distance from EMA50_4h. - Volatility: ATR_4h,
+ATR_4h/price, vol_zscore. - Breakout/pullback geometry: breakout_strength, pullback_depth, reclaim flags. -
+Order flow: OFI_5m, OFI_15m, trade_count_5m, trade_intensity. - Regime features: regime label, market
+proxy  returns/vol,  breadth.  -  Fees:  makerFee,  takerFee  (from  fee  endpoints).  -  Operational  health:
+feed_health_score, recent 429 count, last resync time.
+Optional features (if future enabled): - Funding rate, next settlement time, open interest changes. 
+57
+47
+58
+59
+16
+
+--- PAGE 17 ---
+
+Labels (explicit, implementation-ready)
+Use two label families; both must be constructed from actual fills, not theoretical.
+Label  A  (classification):  “hit  +2R  before  -1R” -  For  each  trade:  -  Positive  class  =  price  reaches
+Entry + 2R before Entry - 1R within horizon H. - Default H = 72h (assumption). - This aligns with
+reward objective and is robust to noisy P&L.
+Label B (regression): “realized R-multiple at exit” - R_multiple = (ExitPrice - EntryPrice) / R
+(long)
+Walk-forward training protocol
+Use expanding or rolling windows:
+Train on last 180 days, validate on next 30 days, test on next 30 days (assumption).
+Standardize features with training-window statistics only.
+Include transaction cost model (fees + slippage) in label computation (i.e., label based on net
+outcomes).
+Deflated Sharpe gate (promotion criterion)
+Because backtests and model-selection over many trials inflate performance claims, require a promotion
+gate based on Deflated Sharpe Ratio concepts. 
+Gate  (default  policy;  assumptions) -  Candidate  model  must  outperform  baseline  (no-ML  filter)  on
+validation and test windows. - Estimated Deflated Sharpe probability that SR exceeds baseline SR must be ≥
+0.95. - If not, model remains in shadow mode.
+Shadow → Canary → Production promotion
+Shadow mode: ML makes decisions but bot executes baseline; compare counterfactual outcomes.
+Canary mode: ML controls at most 10% of trades or 10% of risk budget.
+Promotion: after ≥ 4 weeks stable in canary and meets gates; otherwise rollback.
+Drift detection triggers and retraining rules
+Financial time series concept drift is well-documented; drift detectors can improve runtime vs continuous
+learning and can be applied to raw time series or model error streams. 
+Drift triggers (explicit) - Feature distribution drift: - PSI (population stability index) > 0.25 for key features
+(spread_bps,  ATR_4h/price,  OFI_5m).  -  Calibration  drift:  -  Predicted  probability  decile  calibration  error
+exceeds threshold. - Performance drift: - 30-trade rolling win rate drops by > 2 standard deviations vs
+training expectation.
+Retrain rules - Scheduled retrain weekly. - Triggered retrain if drift detected AND at least 200 new labeled
+trades exist (assumption). - Always keep last two “champion” models for rollback.
+• 
+• 
+• 
+• 
+58
+• 
+• 
+• 
+54
+17
+
+--- PAGE 18 ---
+
+Infrastructure, operations, roadmap, and risk/disclaimer
+Implementation-ready module outline (Codex handoff)
+This is the minimum module breakdown recommended for maintainability and safety.
+Core  services -  ConfigService -  Loads  versioned  config;  supports  live  reload  with  audit  log.  -
+SecretsService -  Retrieves  API  key/secret/passphrase;  enforces  no  logging  of  secrets.  -
+KuCoinAuthSigner - Implements HMAC signing and passphrase encryption exactly per KuCoin auth doc.
+- RestClient - Rate-limit aware; retries; idempotency control via clientOid. - WebSocketManager -
+Token acquisition (bullet-public, bullet-private), heartbeat, reconnects, resubscribe. 
+- OrderBookBuilder - Per symbol: snapshot fetch + delta cache + sequence continuity enforcement per
+KuCoin calibration procedure. 
+-  MarketDataAggregator -  Builds  candles,  rolling  stats,  OFI  buckets,  and  feature  vectors.  -
+UniverseSelector -  Applies  volume/spread/depth  filters;  returns  eligible  list.  -  RegimeEngine -
+Computes market proxy metrics; emits regime. - SignalEngine - Implements archetype A and B; emits
+candidates.  -  ScoringEngine -  Computes  TQS  and  ranks  candidates.  -  RiskManager -  Computes
+position size, enforces caps, places stops, manages kill switches. - ExecutionEngine - Implements post-
+only TTL logic and fallback; validates tick sizes/minFunds; handles order lifecycle. -  PositionManager -
+Tracks  open  positions;  updates  trailing  states;  enforces  exit  rules.  -  ReconciliationService -
+Periodically  reconciles  orders/fills/balances;  repairs  state.  -  ObservabilityService -  Metrics  +
+structured  logs  +  alerting.  -  MLPipeline -  Feature  capture,  label  generation,  training,  registry,  drift
+detection, promotion workflow.
+Data schemas (pseudo-structs)
+SymbolMeta:
+  symbol: string
+  baseCurrency: string
+  quoteCurrency: string
+  priceIncrement: decimal
+  baseIncrement: decimal
+  baseMinSize: decimal
+  baseMaxSize: decimal
+  minFunds: decimal
+  priceLimitRate: decimal
+  makerFeeCoefficient: decimal (optional)
+  takerFeeCoefficient: decimal (optional)
+OrderState:
+  clientOid: string
+  orderId: string (nullable until ack)
+  symbol: string
+  side: "buy"|"sell"
+  type: "limit"|"market"
+10
+60
+19
+18
+
+--- PAGE 19 ---
+
+  postOnly: bool
+  timeInForce: "GTC"|"GTT"|"IOC"|"FOK"
+  price: decimal (nullable)
+  size: decimal (nullable)
+  status: 
+"created"|"sent"|"new"|"open"|"partial"|"filled"|"canceled"|"done"|"rejected"
+  liquidity: "maker"|"taker" (from tradeOrders feed)
+  timestamps: {decision_ts, sent_ts, ack_ts, first_fill_ts, done_ts}
+OrderBookL2:
+  symbol: string
+  bids: map[price]size
+  asks: map[price]size
+  sequence: int64
+  lastUpdateTs: int64
+  isHealthy: bool
+FeatureVector:
+  symbol: string
+  ts: int64
+  returns: {r_1h, r_4h, r_24h, r_3d, r_7d}
+  atr_4h: decimal
+  vol_z: float
+  spread_bps: float
+  depth_50bps: float
+  depth_100bps: float
+  slippage_est: float
+  ofi_5m: float
+  trade_intensity_5m: float
+  regime: "trend"|"chop"|"crash"
+  fees: {maker, taker}
+  ops: {feed_health, rate_limit_stress}
+PositionState:
+  symbol: string
+  entryPrice: decimal
+  entryTs: int64
+  size: decimal
+  stopPrice: decimal
+  R: decimal
+  highSinceEntry: decimal
+  trailingActive: bool
+  trailingStop: decimal
+  partialTaken: {tp2_done, tp3_done}
+19
+
+--- PAGE 20 ---
+
+Core loop pseudo-code (event-driven)
+MAIN():
+  load Config
+  init SecretsService
+  init KuCoinAuthSigner
+  init RestClient with RateLimiter
+  init WebSocketManager (public + private)
+  init OrderBookBuilder, MarketDataAggregator
+  init UniverseSelector, RegimeEngine, SignalEngine, ScoringEngine
+  init RiskManager, ExecutionEngine, PositionManager
+  init ReconciliationService, ObservabilityService, MLPipeline
+  WebSocketManager.connect_public()
+  WebSocketManager.connect_private()
+  schedule periodic tasks:
+    - refresh_symbol_meta (daily + on rejection)
+    - refresh_fee_rates (hourly or daily)
+    - universe_refresh (every 15m)
+    - regime_refresh (every 15m)
+    - reconciliation (every 60s)
+    - health_checks (every 5s)
+    - model_training (weekly + drift-triggered)
+EVENT_LOOP():
+  on WS message:
+    if topic == /market/level2:
+      OrderBookBuilder.on_delta(msg)
+    if topic == /market/match:
+      MarketDataAggregator.on_trade(msg)
+    if topic == /market/ticker:
+      MarketDataAggregator.on_bbo(msg)
+    if topic == /spotMarket/tradeOrders:
+      ExecutionEngine.on_order_update(msg)
+      PositionManager.on_fill_or_done(msg)
+    if topic == /account/balance:
+      ReconciliationService.mark_balance_changed()
+    if topic == /spotMarket/advancedOrders:
+      RiskManager.on_stop_order_update(msg)
+  every 1h candle close:
+    if RiskManager.global_safe_mode: continue
+    universe = UniverseSelector.get_current()
+    regime = RegimeEngine.get_current()
+    candidates = SignalEngine.scan(universe, regime)
+    ranked = ScoringEngine.rank(candidates)
+    for c in ranked:
+20
+
+--- PAGE 21 ---
+
+      if PositionManager.open_positions >= max_concurrent: break
+      if RiskManager.can_open(c) == false: continue
+      if MLPipeline.meta_filter_enabled:
+         if MLPipeline.reject(c.features): continue
+         size = RiskManager.size_with_ml(c)
+      else:
+         size = RiskManager.size(c)
+      ExecutionEngine.enter(c.symbol, size, c.entry_plan)
+      RiskManager.place_protective_stop(c.symbol)  // enforce stop limits
+POSITION_LOOP():
+  for each open position:
+    update highSinceEntry
+    if trailing activation condition met: activate trailing
+    update trailingStop
+    check partial TP rules
+    check time stop
+    generate exit orders via ExecutionEngine as needed
+Order lifecycle flowchart (mermaid)
+flowchart TD
+  A[Decision: Candidate trade] --> B{Pre-trade checks pass?}
+  B -- No --> X[Skip + log reason]
+  B -- Yes --> C[Compute size + validate: ticks/minFunds]
+  C --> D{Valid?}
+  D -- No --> X
+  D -- Yes --> E[Place post-only limit (GTT/TTL)]
+  E --> F{Fill observed via tradeOrders?}
+  F -- Filled/Partial --> G[Update PositionState + place/confirm stop]
+  F -- Not filled before TTL --> H[Requote post-only (<=3)]
+  H --> F
+  F -- Still not filled --> I{Signal still valid?}
+  I -- No --> J[Cancel + exit entry attempt]
+  I -- Yes --> K[Fallback: marketable limit w/ slippage cap]
+  K --> L{Filled?}
+  L -- No --> J
+  L -- Yes --> G
+  G --> M[Manage exits: trailing, partial TP, time stop]
+  M --> N{Exit condition met?}
+  N -- No --> M
+  N -- Yes --> O[Place exit order + update metrics]
+  O --> P[Done + archive trade record]
+21
+
+--- PAGE 22 ---
+
+Architecture diagram (mermaid)
+graph LR
+  subgraph KuCoin
+    WS[Classic WebSocket\npublic + private]
+    REST[Classic REST API\n/hf/* endpoints]
+  end
+  subgraph Bot
+    CFG[ConfigService]
+    SEC[SecretsService]
+    SIG[Auth Signer]
+    WSM[WebSocketManager]
+    RL[RateLimiter]
+    OB[OrderBookBuilder\nL2 local book]
+    MDA[MarketDataAggregator\ncandles + OFI]
+    UNI[UniverseSelector]
+    REG[RegimeEngine]
+    STRAT[SignalEngine\nA/B archetypes]
+    SCORE[ScoringEngine\nTQS ranking]
+    RISK[RiskManager\ncaps + kill switches]
+    EXEC[ExecutionEngine\npost-only TTL + fallback]
+    POS[PositionManager\nstops + trailing + TP]
+    REC[ReconciliationService]
+    OBS[Observability\nmetrics + alerts]
+    ML[MLPipeline\nmeta-model + drift]
+    DB[(Storage:\nfeature store + trades + models)]
+  end
+  WS --> WSM --> OB
+  WS --> WSM --> MDA
+  WS --> WSM --> EXEC
+  REST <--> RL <--> EXEC
+  REST <--> RL <--> REC
+  SIG --> REST
+  CFG --> Bot
+  SEC --> SIG
+  OB --> MDA --> UNI --> STRAT --> SCORE --> RISK --> EXEC --> POS
+  POS --> DB
+  MDA --> DB
+  EXEC --> DB
+  REC --> DB
+  ML <--> DB
+  ML --> SCORE
+  OBS <---> DB
+  OBS --> RISK
+22
+
+--- PAGE 23 ---
+
+Infrastructure/security/deployment checklist
+Containers and runtime - Containerize each service (or run as one process with internal modules for MVP);
+use pinned versions. - Use a process supervisor and health endpoints.
+Secrets and credentials - Secrets manager for API key/secret/passphrase. - Enforce no secrets in logs. - IP
+whitelist required for trade permissions; verify with “my IP” endpoint if needed. 
+Key rotation - Rotate API keys on a fixed cadence (default: 30–90 days; assumption). - Automate rotation
+with dual-key overlap and canary validation.
+Disable withdrawals - Ensure bot keys are not granted withdrawal/transfer permissions (policy).
+Kill switches - Implement kill switch calls and confirm cancellations via order feed or order queries; cancel-
+all endpoint exists. 
+Reconciliation - Periodically reconcile orders/fills and balances; do not rely solely on internal state because
+feed loss during upgrades is explicitly possible. 
+Logging - Structured logs include: decision snapshot, features, regime, order params (without secrets), fill
+outcomes. - Store immutable audit trails for model promotions.
+Operational procedures for KuCoin upgrades and WebSocket/data loss
+KuCoin  announcements  warn  that  during  upgrades,  Classic  WebSocket  feeds  may  experience
+disconnections, latency, or data loss (spot and futures examples). 
+Feed-health scoring (explicit policy) - For each feed, compute: - last_msg_age_ms - heartbeat success -
+L2 sequence continuity (for order book) - Define feed_health_score ∈ [0,1] - 1.0 = all feeds current
+and sequences continuous - 0.0 = critical feed missing or sequences broken
+Safe-mode triggers - If feed_health_score < 0.7 for > 30s: stop new entries and reduce risk (no new
+orders,  manage  exits  only).  -  If  feed_health_score < 0.4:  cancel  open  entry  orders;  only  allow
+protective exits; optionally liquidate to USDT if policy enabled (unspecified). - After recovery: require 10
+minutes stable before resuming entries.
+Service status checks - KuCoin provides a service status endpoint under its newer API docs; use it as an
+additional gating signal, but treat it as non-authoritative relative to direct feed health measurement. 
+Testing plan (backtest → paper → small live → scale)
+Because sandbox availability is uncertain and documented as offline in some KuCoin materials, build tests
+that do not depend on it. 
+Historical backtest - Use 1h/4h candles for signals plus synthetic execution: - Slippage model derived from
+typical spread + depth percentiles. - Fee model from KuCoin fee endpoints snapshot or assumed ranges;
+61
+38
+62
+2
+63
+64
+23
+
+--- PAGE 24 ---
+
+record assumptions. 
+- Include walk-forward evaluation, avoid look-ahead bias.
+Paper trading - Use live WebSocket market feeds; simulate order placement and fills using local L2 book. -
+Persist “virtual fills” and performance.
+Small live - Trade at tiny size with strict caps: - Max 1 position, risk per trade 0.1–0.25% equity (assumption)
+for the first 2 weeks. - Enable full reconciliation and alerts.
+Mocking  for  sandbox -  Implement  a  mock  exchange  adapter  that  accepts  orders,  enforces  tick  size/
+minFunds rules, and simulates partial fills based on local L2.
+Order  test  endpoints -  Use  KuCoin  order  test  endpoints  where  available  to  validate  signing  without
+submitting live orders (note: futures test endpoint exists and states orders do not enter matching and
+cannot be queried). 
+Phased development roadmap (MVP → v1 → v2)
+Phase Priority Deliverables Notes
+MVP P0
+Auth signer + REST client + WS manager
+(public+private), symbol meta cache, local L2
+builder , basic paper trading, full logging
+Must implement correct
+signatures, token refresh,
+heartbeat, L2 calibration. 
+MVP P0
+Strategy skeleton: universe filters + regime
+engine + archetype A/B detection + TQS
+ranking
+Conservative defaults.
+MVP P0 Risk manager: 1% sizing, 5 max positions, 6%
+portfolio cap, kill switch, reconciliationEnforce KuCoin order limits. 
+v1 P1 Live spot trading: post-only TTL + fallback, stop
+orders, trailing logic, partial TP , time stop
+Must track maker/taker via
+order feed. 
+v1 P1 Observability: metrics dashboard + alerting,
+feed-health safe-mode automation
+Must handle KuCoin upgrade
+risks. 
+v1 P1 ML meta-model v0: dataset builder , walk-
+forward training, shadow mode scoring
+Include Deflated Sharpe gate. 
+v2 P2
+Futures extension: funding-rate features,
+shorting, leverage controls, liquidation risk
+management
+Funding docs and settlement
+timings vary; treat as high risk. 
+v2 P2 Drift-aware retraining automation, canary
+promotion, rollback automation
+Concept drift detectors per
+literature. 
+v2 P2 Optional attention/sentiment integrations with
+robust fallbacks
+Must not be required for
+trading. 
+41
+65
+66
+44
+67
+2
+58
+68
+54
+48
+24
+
+--- PAGE 25 ---
+
+Risk and disclaimer section
+Crypto trading—especially “high-risk, high-reward”—can result in  rapid, total loss of capital. This spec
+emphasizes safety controls, but no control eliminates market risk, liquidity risk, operational risk, or model
+risk. Crypto markets exhibit regime changes and non-stationarity; even historically profitable strategies can
+fail abruptly, and ML systems are prone to selection bias and overfitting if not evaluated properly. 
+KuCoin-specific operational risks include API/WebSocket disruptions during upgrades, potential data loss/
+latency, and strict exchange constraints (tick sizes, minFunds, order limits). The bot must be designed to
+halt trading safely when these risks materialize. 
+https://onlinelibrary.wiley.com/doi/abs/10.1111/jfir .12317
+https://onlinelibrary.wiley.com/doi/abs/10.1111/jfir .12317
+Announcement of KuCoin API Upgrade - January 12, 2026
+https://www.kucoin.com/announcement/id-announcement-of-kucoin-api-upgrade-january-12-2026?utm_source=chatgpt.com
+https://www.kucoin.com/docs-new/rest/spot-trading/market-data/get-symbol
+https://www.kucoin.com/docs-new/rest/spot-trading/market-data/get-symbol
+https://www.nber .org/system/files/working_papers/w24877/w24877.pdf
+https://www.nber .org/system/files/working_papers/w24877/w24877.pdf
+https://www.davidhbailey.com/dhbpapers/deflated-sharpe.pdf
+https://www.davidhbailey.com/dhbpapers/deflated-sharpe.pdf
+https://www.kucoin.com/docs-new/terms-definitions
+https://www.kucoin.com/docs-new/terms-definitions
+https://www.kucoin.com/docs-new/rest/spot-trading/orders/add-order-sync
+https://www.kucoin.com/docs-new/rest/spot-trading/orders/add-order-sync
+Get Actual Fee - Spot/Margin
+https://www.kucoin.com/docs-new/rest/account-info/trade-fee/get-actual-fee-spot-margin?utm_source=chatgpt.com
+Authentication - KUCOIN API
+https://www.kucoin.com/docs-new/authentication
+https://www.kucoin.com/support/360015102174
+https://www.kucoin.com/support/360015102174
+https://www.kucoin.com/docs-new/rate-limit
+https://www.kucoin.com/docs-new/rate-limit
+Introduction - KUCOIN API
+https://www.kucoin.com/docs-new/websocket-api/base-info/introduction
+Get Public Token - Classic Spot/Margin - KUCOIN API
+https://www.kucoin.com/docs-new/websocket-api/base-info/get-public-token-spot-margin
+https://www.kucoin.com/docs-new/3470068w0
+https://www.kucoin.com/docs-new/3470068w0
+69
+70
+1
+2 62 70
+3 7 25 56 57
+4 45 49
+5 58
+6 67
+8
+9 41
+10 11 39 66
+12 61
+13 14
+15 18
+16 17 60
+19
+25
+
+--- PAGE 26 ---
+
+Trade - KUCOIN API
+https://www.kucoin.com/docs-new/3470072w0?utm_source=chatgpt.com
+Ticker - KUCOIN API
+https://www.kucoin.com/docs-new/3470063w0?utm_source=chatgpt.com
+Order V1 - KUCOIN API
+https://www.kucoin.com/docs-new/3470074w0
+https://www.kucoin.com/docs-new/3470075w0
+https://www.kucoin.com/docs-new/3470075w0
+https://www.kucoin.com/docs-new/3470139w0
+https://www.kucoin.com/docs-new/3470139w0
+https://www.kucoin.com/docs-new/rest/spot-trading/orders/add-order
+https://www.kucoin.com/docs-new/rest/spot-trading/orders/add-order
+https://www.kucoin.com/docs-new/rest/spot-trading/orders/add-stop-order
+https://www.kucoin.com/docs-new/rest/spot-trading/orders/add-stop-order
+The KuCoin Spot API High-Frequency Account Is Now ...
+https://www.kucoin.com/announcement/the-kucoin-spot-api-high-frequency-account-is-now-officially-launched?
+utm_source=chatgpt.com
+Introduction - KUCOIN API
+https://www.kucoin.com/docs-new/rest/ua/introduction
+KuCoin Will Delist the Sandbox Mode
+https://www.kucoin.com/announcement/kucoin-will-delist-the-sandbox-mode-0629?utm_source=chatgpt.com
+Sandbox | KuCoin API Documentation
+https://www.kucoin.th/docs/beginners/sandbox?utm_source=chatgpt.com
+https://www.kucoin.com/docs-new/abandoned-endpoints/spot-trading/orders/add-order-old
+https://www.kucoin.com/docs-new/abandoned-endpoints/spot-trading/orders/add-order-old
+Get Trade History - KUCOIN API
+https://www.kucoin.com/docs-new/api-3470180?utm_source=chatgpt.com
+Cancel All Orders - KUCOIN API
+https://www.kucoin.com/docs-new/rest/spot-trading/orders/cancel-all-orders?utm_source=chatgpt.com
+Get All Symbols - KUCOIN API
+https://www.kucoin.com/docs-new/rest/spot-trading/market-data/get-all-symbols?utm_source=chatgpt.com
+How are Fees Calculated and Charged?
+https://www.kucoin.com/support/360015188494?utm_source=chatgpt.com
+https://www.kucoin.com/docs-new/rest/futures-trading/orders/get-order-list
+https://www.kucoin.com/docs-new/rest/futures-trading/orders/get-order-list
+https://www.nber .org/system/files/working_papers/w25882/w25882.pdf
+https://www.nber .org/system/files/working_papers/w25882/w25882.pdf
+https://www.sciencedirect.com/science/article/pii/S1386418126000029
+https://www.sciencedirect.com/science/article/pii/S1386418126000029
+20
+21
+22
+23
+24
+26 29 30 35 44 55
+27
+28 31
+32
+33
+34 64
+36
+37
+38
+40
+42
+43
+46
+47 50
+26
+
+--- PAGE 27 ---
+
+https://www.sciencedirect.com/science/article/pii/S2214635024001060
+https://www.sciencedirect.com/science/article/pii/S2214635024001060
+https://www.kucoin.com/docs-new/api-3470265
+https://www.kucoin.com/docs-new/api-3470265
+https://www.kucoin.com/docs-new/rest/futures-trading/funding-fees/get-public-funding-history
+https://www.kucoin.com/docs-new/rest/futures-trading/funding-fees/get-public-funding-history
+https://www.kucoin.com/support/26695933047705
+https://www.kucoin.com/support/26695933047705
+https://arxiv.org/abs/2103.14079
+https://arxiv.org/abs/2103.14079
+https://www.kucoin.com/docs-new/rest/ua/get-service-status
+https://www.kucoin.com/docs-new/rest/ua/get-service-status
+Add Order Test - KUCOIN API
+https://www.kucoin.com/docs-new/rest/futures-trading/orders/add-order-test?utm_source=chatgpt.com
+48
+51 59 68
+52
+53
+54 69
+63
+65
+27
