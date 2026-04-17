@@ -1,4 +1,4 @@
-# KuCoin High-Risk High-Reward Trading Bot
+# Crypto Trading Bot
 
 Production-oriented, event-driven crypto bot built to the provided KuCoin specification.
 
